@@ -76,6 +76,47 @@ export const PALETTE = {
 
 export const FONT = '"Segoe UI", system-ui, sans-serif';
 
+// Upgrades (Phase 2): offered after signals 1 and 2, pick 1 of 3, once each.
+// The trio is drawn deterministically from the seed + which signal, never
+// from the live RNG, so the same seed always offers the same choices.
+export const UPGRADES = [
+  { id: 'deepEcho', name: 'Deep Echo', desc: '+35% scanner radius — one pulse sees much farther.' },
+  { id: 'efficientCore', name: 'Efficient Core', desc: '−25% energy drain — the tank lasts longer.' },
+  { id: 'ionDrive', name: 'Ion Drive', desc: '+20% speed and thrust — outrun the dark.' },
+  { id: 'rapidRecharge', name: 'Rapid Recharge', desc: 'Scanner recharges in 15s instead of 22s.' },
+  { id: 'reinforcedHull', name: 'Reinforced Hull', desc: '+25 max hull and repair 25 hull now.' },
+  { id: 'resourceMagnet', name: 'Resource Magnet', desc: 'Crystals fly to the ship from 140u away.' },
+];
+
+export const UPGRADE_EFFECTS = {
+  deepEcho: { scanRadiusMult: 1.35 },
+  efficientCore: { drainMult: 0.75 },
+  ionDrive: { speedMult: 1.2 },
+  rapidRecharge: { regenSecs: 15 },
+  reinforcedHull: { hullBonus: 25 },
+  resourceMagnet: { magnetRange: 140 },
+};
+
+// Void Collapse (Phase 2): starts the instant signal 3 is recovered.
+// The safe radius shrinks 3000 → 150 over 22 s; outside it the hull
+// burns at 16/s. The wormhole at the origin is the only way out.
+export const COLLAPSE = {
+  duration: 22, // seconds the boundary takes to close in
+  startRadius: 3000, // safe radius when the collapse starts
+  endRadius: 150, // safe radius when the 22 s are up
+  damagePerSec: 16, // hull lost per second outside the safe radius
+};
+
+// Signal spawn ranges from the origin, one per zone:
+// Silence (0–900), Drift (900–1800), Abyss (1800–3000).
+export const SIGNAL_RANGES = [
+  [520, 680], // signal 1 — beyond the 420u scan radius, so the first discovery needs travel
+  [1200, 1700], // signal 2
+  [2300, 2700], // signal 3
+];
+
+export const CRYSTAL_NEAR_SIGNAL = 130; // a crystal is guaranteed this close to signals 1 and 3
+
 export const BEST_KEY = 'echoes-of-the-void.best';
 
 export const LOGS = [

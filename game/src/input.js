@@ -5,10 +5,11 @@
 // Contract (BUILD_SPEC.md):
 //   ACTION_CONFIRM = 1, ACTION_PAUSE = 2, ACTION_SCAN = 4
 //   createInput(canvas) -> { direction(), thrust(), brake(), boost(),
-//                             takeActions(), takeClick(), destroy() }
+//                             takeActions(), takeChoice(), takeClick(), destroy() }
 //   WASD/arrows: W/up thrust, A/D or left/right turn, S/down brake.
 //   SPACE scan (and confirm on menus), SHIFT boost, P/Esc pause,
 //   ENTER/SPACE confirm. Pointer click: confirm on menus, scan in play.
+//   Keys 1/2/3 pick an upgrade card while the picker is open.
 //   Handled keys get preventDefault; blur clears held keys.
 
 export const ACTION_CONFIRM = 1;
@@ -26,6 +27,7 @@ const HANDLED_KEYS = new Set([
 export function createInput(canvas) {
   const held = new Set();
   let queuedActions = 0;
+  let queuedChoice = -1; // upgrade pick: 0/1/2 for keys 1/2/3, -1 = none
   let lastClick = null;
   let destroyed = false;
 
@@ -50,6 +52,9 @@ export function createInput(canvas) {
       if (k === ' ') queuedActions |= ACTION_SCAN;
     } else if (k === 'p' || k === 'escape') {
       queuedActions |= ACTION_PAUSE;
+    } else if (k === '1' || k === '2' || k === '3') {
+      // Upgrade picker choice (only read while the picker is open).
+      queuedChoice = k.charCodeAt(0) - 49;
     }
   }
 
@@ -108,6 +113,14 @@ export function createInput(canvas) {
     return actions;
   }
 
+  // The upgrade choice queued since the last call (0/1/2), or -1.
+  // Reading clears it, so each keypress picks exactly once.
+  function takeChoice() {
+    const choice = queuedChoice;
+    queuedChoice = -1;
+    return choice;
+  }
+
   // The most recent pointer click in canvas-logical coordinates, or null.
   // Reading clears it, so each click is consumed exactly once.
   function takeClick() {
@@ -125,8 +138,9 @@ export function createInput(canvas) {
     canvas.removeEventListener('pointerdown', onPointerDown);
     held.clear();
     queuedActions = 0;
+    queuedChoice = -1;
     lastClick = null;
   }
 
-  return { direction, thrust, brake, boost, takeActions, takeClick, destroy };
+  return { direction, thrust, brake, boost, takeActions, takeChoice, takeClick, destroy };
 }

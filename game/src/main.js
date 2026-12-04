@@ -1,18 +1,19 @@
 // Echoes of the Void — boot and the one loop (Phase 1).
 // Input is read once per frame, the world advances in fixed 1/60 s steps
 // (several in a slow frame, none in a fast one), and the renderer paints
-// what is there. The game moves between four screens: title, play, paused
-// and game over (win and lose share the over screen).
+// what is there. The game moves between five screens: title, play, paused,
+// upgrade picker (after signals 1 and 2) and game over (win and lose
+// share the over screen).
 //
 // ?seed=N fixes the world. ?shot=cover|scan|signal|escape (with &seed=N)
 // stages that scene instead of running the loop, paints it twice and sets
 // window.__shotReady for a screenshot.
-import { BEST_KEY, STEP } from './config.js';
+import { BEST_KEY, STEP, UPGRADES } from './config.js';
 import { createRandom } from './random.js';
-import { createWorld, EVENT_CRYSTAL, EVENT_DISCOVER, EVENT_HIT, EVENT_OVER, EVENT_SIGNAL, EVENT_WIN } from './world.js';
+import { createWorld, EVENT_CRYSTAL, EVENT_DISCOVER, EVENT_HIT, EVENT_OVER, EVENT_SIGNAL, EVENT_UPGRADE, EVENT_WIN } from './world.js';
 import { ACTION_CONFIRM, ACTION_PAUSE, ACTION_SCAN, createInput } from './input.js';
 import { createAudio } from './audio.js';
-import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE, SCREEN_WIN } from './render.js';
+import { createRenderer, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE, SCREEN_UPGRADE, SCREEN_WIN } from './render.js';
 import { stageShot } from './shots.js';
 
 /** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
@@ -98,7 +99,24 @@ function runGame() {
   // started, so the frame's step can drop the scan bit Space also queued:
   // the Space that starts the game must not also fire a scan pulse, or a
   // scan from the spawn point could discover signal 1 for free.
-  function handleActions(actions, click) {
+  // `choice` is the upgrade pick (0/1/2) queued by keys 1/2/3, or -1.
+  function handleActions(actions, click, choice) {
+    if (screen === SCREEN_UPGRADE) {
+      // The world is paused while the picker is open; a key or a click
+      // on a card installs the upgrade and resumes play.
+      let pick = choice;
+      if (pick < 0 && click) pick = renderer.upgradeHit(click.x, click.y);
+      if (pick >= 0) {
+        const id = world.applyUpgrade(pick);
+        if (id) {
+          const def = UPGRADES.find((u) => u.id === id);
+          audio.discover();
+          announce('Upgrade installed: ' + (def ? def.name : id) + '.');
+        }
+        screen = SCREEN_PLAY;
+      }
+      return false;
+    }
     if (click && screen === SCREEN_PLAY) {
       pendingScan = true;
       audio.scan();
@@ -137,7 +155,15 @@ function runGame() {
     });
     if (events & EVENT_SIGNAL) {
       audio.discover();
-      announce('Ancient signal recovered. A wormhole has opened at the origin — return to escape.');
+      if (events & EVENT_UPGRADE) {
+        // Signals 1 and 2 earn an upgrade: the world pauses on the picker
+        // until the player chooses (step() stops being called for this
+        // screen, so no energy drains while they decide).
+        screen = SCREEN_UPGRADE;
+        announce('Ancient signal recovered. Choose an upgrade — press 1, 2 or 3.');
+      } else {
+        announce('Ancient signal recovered. The void is collapsing — return to the wormhole.');
+      }
     } else if (events & EVENT_DISCOVER) {
       audio.discover();
     }
@@ -154,10 +180,12 @@ function runGame() {
     requestAnimationFrame(frame);
     accumulator += Math.min((now - last) / 1000, MAX_FRAME);
     last = now;
-    // Read the one-shot actions and the click exactly once per frame.
+    // Read the one-shot actions, the upgrade pick and the click exactly
+    // once per frame.
     const actions = input.takeActions();
+    const choice = input.takeChoice();
     const click = input.takeClick();
-    const justStarted = handleActions(actions, click);
+    const justStarted = handleActions(actions, click, choice);
     const playActions = justStarted ? (actions & ~ACTION_SCAN) : actions;
     if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
       while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {

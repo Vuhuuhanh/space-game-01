@@ -31,11 +31,14 @@
 // 'artifact', 'anomaly', 'signal', 'wormhole', 'well') so the renderer
 // does not depend on the exact constant spelling world.js uses.
 
+import { UPGRADES, COLLAPSE } from './config.js';
+
 export const SCREEN_TITLE = 'title';
 export const SCREEN_PLAY = 'play';
 export const SCREEN_PAUSED = 'paused';
 export const SCREEN_OVER = 'over';
 export const SCREEN_WIN = 'win';
+export const SCREEN_UPGRADE = 'upgrade';
 
 const VIEW_W = 1280;
 const VIEW_H = 720;
@@ -469,6 +472,38 @@ export function createRenderer(canvas) {
     ctx.restore();
   }
 
+  // The collapse boundary: a burning crimson ring around the origin at
+  // the current safe radius, with the doomed outside tinted red. Drawn
+  // above the fog so the player always sees how much sky is left.
+  function drawCollapse(state, cam, now) {
+    const collapse = state.collapse;
+    if (!collapse || !collapse.active || state.won) return;
+    const origin = originOf(state);
+    const sx = origin.x - cam.x;
+    const sy = origin.y - cam.y;
+    const r = collapse.radius || COLLAPSE.startRadius;
+    ctx.save();
+    // Red wash outside the safe circle.
+    ctx.beginPath();
+    ctx.rect(0, 0, VIEW_W, VIEW_H);
+    ctx.arc(sx, sy, r, 0, Math.PI * 2, true);
+    ctx.fillStyle = 'rgba(160, 16, 32, 0.10)';
+    ctx.fill('evenodd');
+    // The burning edge itself, pulsing.
+    const pulse = 0.6 + 0.4 * Math.sin(now * 5);
+    ctx.strokeStyle = 'rgba(255, 70, 90, ' + (0.55 + 0.35 * pulse) + ')';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255, 120, 130, 0.35)';
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   function drawFog(state, cam, ship) {
     const fog = fogDataOf(state);
     const origin = originOf(state);
@@ -524,7 +559,9 @@ export function createRenderer(canvas) {
     const progress = clamp(age / duration, 0, 1);
     const sx = pulse.x - cam.x;
     const sy = pulse.y - cam.y;
-    const radius = 40 + progress * SCAN_RADIUS;
+    // Deep Echo widens the pulse to match the real scan radius.
+    const scanRadius = (state.scanRadius && state.scanRadius > 0) ? state.scanRadius : SCAN_RADIUS;
+    const radius = 40 + progress * scanRadius;
     // Soft light disc that briefly lifts the fog inside the pulse.
     const glow = ctx.createRadialGradient(sx, sy, 0, sx, sy, radius);
     glow.addColorStop(0, 'rgba(110, 231, 255, ' + (0.20 * (1 - progress)) + ')');
@@ -674,11 +711,12 @@ export function createRenderer(canvas) {
     ctx.fillStyle = 'rgba(110, 231, 255, 0.25)';
     ctx.fillRect(0, 58, VIEW_W, 1);
 
-    // Energy (left) and hull bars.
+    // Energy (left) and hull bars. Reinforced Hull raises the hull cap.
+    const hullMax = (typeof ship.hullMax === 'number' && ship.hullMax > 0) ? ship.hullMax : 100;
     bar(16, 10, 170, 12, energy / 100,
       energy > 30 ? '#4fd68a' : '#e84c5a', 'ENERGY', Math.round(energy) + '');
-    bar(210, 10, 170, 12, hull / 100,
-      hull > 30 ? '#6ea8ff' : '#e84c5a', 'HULL', Math.round(hull) + '');
+    bar(210, 10, 170, 12, hull / hullMax,
+      hull > 30 ? '#6ea8ff' : '#e84c5a', 'HULL', Math.round(hull) + '/' + hullMax);
 
     // Scanner charge pips.
     ctx.font = FONT_BODY;
@@ -703,10 +741,12 @@ export function createRenderer(canvas) {
       ctx.stroke();
     }
     // Regen hint while a charge is missing, on the pips' row so it never
-    // collides with the centred zone / signals line below.
+    // collides with the centred zone / signals line below. Rapid Recharge
+    // shortens the wait from 22s to 15s.
+    const regenSecs = (typeof ship.regenSecs === 'number' && ship.regenSecs > 0) ? ship.regenSecs : 22;
     if (charges < 3 && typeof ship.regenTimer === 'number') {
       ctx.fillStyle = '#9fb4c8';
-      ctx.fillText('+' + Math.max(0, Math.ceil(22 - ship.regenTimer)) + 's', 552, 16);
+      ctx.fillText('+' + Math.max(0, Math.ceil(regenSecs - ship.regenTimer)) + 's', 552, 16);
     }
 
     // Zone name, centred.
@@ -793,9 +833,11 @@ export function createRenderer(canvas) {
       }
     }
 
-    // Void Collapse warning banner.
-    if (state.collapse && state.collapse.active) {
-      const banner = 'VOID COLLAPSE — RETURN TO THE WORMHOLE';
+    // Void Collapse warning banner with the seconds left on the clock.
+    // Hidden once the ship has escaped — the win screen speaks for itself.
+    if (state.collapse && state.collapse.active && !state.won) {
+      const left = Math.max(0, COLLAPSE.duration - (state.collapse.timer || 0));
+      const banner = 'VOID COLLAPSE — RETURN TO THE WORMHOLE  ·  ' + Math.ceil(left) + 's';
       ctx.font = 'bold 16px "Segoe UI", system-ui, sans-serif';
       const bw = ctx.measureText(banner).width + 36;
       const bx = (VIEW_W - bw) / 2;
@@ -810,6 +852,20 @@ export function createRenderer(canvas) {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(banner, VIEW_W / 2, by + 15);
+    }
+
+    // Installed upgrades, bottom-left: the run's build is visible at a
+    // glance, which is what makes the choices feel like they matter.
+    if (Array.isArray(state.upgrades) && state.upgrades.length > 0) {
+      const names = state.upgrades.map((id) => {
+        const def = UPGRADES.find((u) => u.id === id);
+        return def ? def.name : id;
+      });
+      ctx.font = FONT_BODY;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillStyle = 'rgba(255, 215, 106, 0.85)';
+      ctx.fillText('UPGRADES  ' + names.join('  ·  '), 16, VIEW_H - 12);
     }
 
     // Controls hint, bottom-right, subtle.
@@ -875,6 +931,67 @@ export function createRenderer(canvas) {
     ctx.fillText('Press P or Esc to resume', VIEW_W / 2, 380);
   }
 
+  // Upgrade picker: three cards in a row. The layout lives in one place
+  // (UPGRADE_LAYOUT) so drawUpgrade and upgradeHit can never disagree.
+  const UPGRADE_LAYOUT = { cardW: 340, cardH: 210, gap: 24, y: 250 };
+
+  function upgradeCardRect(i) {
+    const L = UPGRADE_LAYOUT;
+    const totalW = 3 * L.cardW + 2 * L.gap;
+    const x0 = (VIEW_W - totalW) / 2;
+    return { x: x0 + i * (L.cardW + L.gap), y: L.y, w: L.cardW, h: L.cardH };
+  }
+
+  function drawUpgrade(state) {
+    const choices = Array.isArray(state.upgradeChoices) ? state.upgradeChoices : [];
+    dimOverlay(0.62);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = '#6ee7ff';
+    ctx.font = FONT_BIG;
+    ctx.fillText('SIGNAL RECOVERED', VIEW_W / 2, 170);
+    ctx.fillStyle = '#eaf6ff';
+    ctx.font = FONT_SUBTITLE;
+    ctx.fillText('Choose one system to improve — the void will not wait.', VIEW_W / 2, 208);
+    for (let i = 0; i < choices.length; i++) {
+      const def = UPGRADES.find((u) => u.id === choices[i]);
+      if (!def) continue;
+      const r = upgradeCardRect(i);
+      ctx.fillStyle = 'rgba(6, 14, 26, 0.92)';
+      ctx.fillRect(r.x, r.y, r.w, r.h);
+      ctx.strokeStyle = 'rgba(110, 231, 255, 0.55)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
+      ctx.fillStyle = '#6ee7ff';
+      ctx.font = 'bold 22px "Segoe UI", system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText('[' + (i + 1) + ']', r.x + 18, r.y + 38);
+      ctx.fillStyle = '#eaf6ff';
+      ctx.font = 'bold 22px "Segoe UI", system-ui, sans-serif';
+      ctx.fillText(def.name, r.x + 18, r.y + 78);
+      ctx.fillStyle = '#cfe9f5';
+      ctx.font = '15px "Segoe UI", system-ui, sans-serif';
+      const lines = wrapText(ctx, def.desc, r.w - 36);
+      for (let li = 0; li < lines.length; li++) {
+        ctx.fillText(lines[li], r.x + 18, r.y + 112 + li * 22);
+      }
+    }
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 18px "Segoe UI", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('PRESS 1, 2 OR 3 — OR CLICK A CARD', VIEW_W / 2, UPGRADE_LAYOUT.y + UPGRADE_LAYOUT.cardH + 52);
+  }
+
+  // Hit-test a canvas-logical click against the upgrade cards: the index
+  // of the card under (x, y), or -1. Same rectangles drawUpgrade paints.
+  function upgradeHit(x, y) {
+    for (let i = 0; i < 3; i++) {
+      const r = upgradeCardRect(i);
+      if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) return i;
+    }
+    return -1;
+  }
+
   function scoreBreakdown(state) {
     const signals = state.signalsFound || 0;
     const won = !!state.won;
@@ -908,7 +1025,9 @@ export function createRenderer(canvas) {
         : 'All three anchors recovered. The wormhole held.';
     } else if (ship.hull <= 0) {
       headline = 'LOST TO THE VOID';
-      reason = 'Hull destroyed — the ship broke apart in the dark.';
+      reason = (state.collapse && state.collapse.active)
+        ? 'The collapse caught the ship — the void closed in.'
+        : 'Hull destroyed — the ship broke apart in the dark.';
     } else if (ship.energy <= 0) {
       headline = 'LOST TO THE VOID';
       reason = 'Energy depleted — the ship went cold and silent.';
@@ -988,6 +1107,7 @@ export function createRenderer(canvas) {
         }
       }
       drawFog(state, cam, ship);
+      drawCollapse(state, cam, now);
       drawScanPulse(state, cam, now);
       drawShip(state, cam, now);
       // A soft pool of light around the ship, above the fog.
@@ -1009,6 +1129,8 @@ export function createRenderer(canvas) {
       drawTitle(state, best || 0, now);
     } else if (screen === SCREEN_PAUSED) {
       drawPaused();
+    } else if (screen === SCREEN_UPGRADE) {
+      drawUpgrade(state || {});
     } else if (screen === SCREEN_WIN) {
       drawOver(state || {}, best || 0, true);
     } else if (screen === SCREEN_OVER) {
@@ -1016,5 +1138,5 @@ export function createRenderer(canvas) {
     }
   }
 
-  return { draw };
+  return { draw, upgradeHit };
 }
