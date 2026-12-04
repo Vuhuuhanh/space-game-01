@@ -10,7 +10,7 @@ import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE, SCREEN_WIN } from './render.js'
 const COVER_SECONDS = 5;
 const SCAN_SECONDS = 16;
 const SIGNAL_LIMIT_SECONDS = 90;
-const ESCAPE_LIMIT_SECONDS = 240;
+const ESCAPE_LIMIT_SECONDS = 300; // the full run: 3 signals, 2 upgrades, collapse, escape
 
 /** Steer toward (tx, ty): turn to face the target, thrust when roughly aligned. */
 function steerTo(state, tx, ty) {
@@ -23,10 +23,10 @@ function steerTo(state, tx, ty) {
   return { thrust: Math.abs(diff) < 1.2, turn, boost: false, brake: false, scan: false };
 }
 
-/** The current signal item (Phase 1 has exactly one), or null. */
+/** The current signal (the first one not yet recovered), or null. */
 function currentSignal(state) {
   for (const item of state.items) {
-    if (item.kind === 7 && item.active) return item; // KIND_SIGNAL
+    if (item.kind === 7 && item.active && !item.discovered) return item; // KIND_SIGNAL
   }
   return null;
 }
@@ -81,18 +81,22 @@ export function stageShot(name, world) {
     return { screen: SCREEN_PLAY, best: world.score };
   }
 
-  // Escape: recover signal 1, then fly home to the wormhole and win.
-  // If the signal was found without leaving home (a scan from the spawn
-  // point), first fly out toward it so the escape can count at all.
+  // Escape: recover all three signals (taking the first upgrade offered
+  // after signals 1 and 2, the way the picker would), then fly home
+  // through the Void Collapse and win at the wormhole.
   for (let i = 0; i < ESCAPE_LIMIT_SECONDS / STEP; i++) {
+    const signal = currentSignal(world);
     let target;
-    if (world.signalsFound === 0) target = signal;
-    else if (!world.leftHome) target = signal;
+    if (signal) target = signal;
+    else if (!world.leftHome) target = { x: 600, y: 0 };
     else target = { x: 0, y: 0 };
     const input = steerTo(world, target.x, target.y);
     const d = Math.hypot(target.x - world.ship.x, target.y - world.ship.y);
-    if (world.signalsFound === 0 && d < 380) input.scan = true;
+    if (signal && d < 380) input.scan = true;
     const events = world.step(STEP, input);
+    // The picker pauses the world in real play; the autopilot just takes
+    // the first offered upgrade and keeps flying.
+    if (world.upgradePending) world.applyUpgrade(0);
     if (events & EVENT_WIN) break;
     if (events & EVENT_OVER) break;
   }

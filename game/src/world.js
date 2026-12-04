@@ -1,11 +1,15 @@
-// Echoes of the Void — simulation core (Phase 1).
+// Echoes of the Void — simulation core (Phase 2: the full V2.0 game).
 // Pure deterministic simulation: same seed + same inputs = same states.
 // No allocation after createWorld: items, the log pool and the reset snapshot
 // are preallocated once; step() only mutates existing objects and numbers.
-// Phase 1 scope: 1 signal (signal 1), wormhole escape win, hull/energy lose.
-// The collapse field exists in state but stays inactive until Phase 2.
+// Phase 2 scope: 3 sequential signals (one per zone), upgrades after
+// signals 1 and 2, Void Collapse after signal 3, wormhole escape win,
+// hull/energy/collapse lose. The upgrade trio offered after each signal is
+// a pure function of the seed + which signal, never of the live RNG, so a
+// run replays identically from its seed.
 import {
   WORLD, SHIP, SCANNER, ENERGY, HULL, ZONES, SCORES, LOGS, COUNTS,
+  UPGRADES, UPGRADE_EFFECTS, COLLAPSE, SIGNAL_RANGES, CRYSTAL_NEAR_SIGNAL,
 } from './config.js';
 import { createRandom } from './random.js';
 
@@ -27,6 +31,8 @@ export const EVENT_HIT = 4;
 export const EVENT_OVER = 8;
 export const EVENT_WIN = 16;
 export const EVENT_CRYSTAL = 32;
+export const EVENT_UPGRADE = 64; // an upgrade choice is waiting (main.js opens the picker)
+export const EVENT_COLLAPSE = 128; // collapse damage ticked this step
 
 const MAX_LOG = 8; // log panel keeps the last 8 entries
 const LOG_POOL = 16; // pooled log objects, cycled so none in use is reused
@@ -34,15 +40,12 @@ const FOG_TILES = 120; // fog-of-war tile mask is 120x120 over the 6000-unit wor
 const FOG_TILE = WORLD.size / FOG_TILES; // 50 world units per fog tile
 const DISCOVER_RANGE = 120; // proximity discovery range, units
 const SIGNAL_RANGE = 140; // proximity range for the current signal
-const CRYSTAL_RANGE = 44; // auto-collect range for crystals
+const CRYSTAL_RANGE = 44; // auto-collect range for crystals (140 with Resource Magnet)
 const WORMHOLE_RANGE = 90; // escape activation range
 const WELL_RANGE = 300; // gravity well pull range
 const WELL_PULL = 90; // max pull acceleration, units per second^2
 const PULSE_TIME = 1.2; // scan pulse ring animation lifetime, seconds
 const HALF = WORLD.size / 2; // world extends -HALF..HALF on both axes
-const SIGNAL_MIN = 520; // signal 1 spawn distance from origin: beyond the
-const SIGNAL_MAX = 680; // 420u scan radius, so the first discovery always
-// involves travel — a scan from the spawn point must not find it for free.
 const ASTEROID_MIN = 250; // nothing spawns on top of the ship at origin
 const EMPTY_INPUT = { thrust: false, turn: 0, boost: false, scan: false };
 
@@ -56,7 +59,7 @@ export function createWorld(random, seed = 0) {
   }
 
   const total = COUNTS.planets + COUNTS.artifacts + COUNTS.anomalies
-    + COUNTS.asteroids + COUNTS.crystals + COUNTS.wells + 2; // + signal, wormhole
+    + COUNTS.asteroids + COUNTS.crystals + COUNTS.wells + 4; // + 3 signals, wormhole
 
   // Preallocated item slots: fixed fields, reused for the life of the world.
   const items = [];
@@ -93,28 +96,36 @@ export function createWorld(random, seed = 0) {
     seed,
     ship: {
       x: 0, y: 0, vx: 0, vy: 0, angle: 0, r: SHIP.radius,
-      hull: HULL.max, energy: ENERGY.max,
-      charges: SCANNER.charges, regenTimer: 0, invuln: 0, thrust: false,
+      hull: HULL.max, hullMax: HULL.max, energy: ENERGY.max,
+      charges: SCANNER.charges, regenTimer: 0, regenSecs: SCANNER.regen,
+      invuln: 0, thrust: false,
     },
     items,
     fog: new Uint8Array(FOG_TILES * FOG_TILES), // 1 = permanently revealed by a scan
     signalsFound: 0,
-    signalsTotal: 1, // Phase 1: signal 1 only
+    signalsTotal: 3,
     score: 0,
     scoreExplore: 0, // planets / artifacts / anomalies subtotal, for the end screen
     scoreBonus: 0, // remaining-energy ×5 + hull ×2 bonus on escape
     elapsed: 0,
     log: [],
     zone: ZONES[0].name,
-    collapse: { active: false, radius: HALF, timer: 0, duration: 22 },
+    collapse: { active: false, radius: COLLAPSE.startRadius, timer: 0, duration: COLLAPSE.duration, warned: false },
     pulse: { active: false, t: 0, x: 0, y: 0, age: 0, duration: PULSE_TIME },
+    scanRadius: SCANNER.radius, // Deep Echo raises this to 567
+    drainMult: 1, // Efficient Core lowers this to 0.75
+    speedMult: 1, // Ion Drive raises this to 1.2
+    magnetRange: CRYSTAL_RANGE, // Resource Magnet raises this to 140
+    upgrades: [], // applied upgrade ids, in the order picked
+    upgradePending: false, // true while the picker waits for a choice
+    upgradeChoices: [], // ids offered by the pending picker (3, distinct)
     leftHome: false, // set once the ship has flown >200u from the origin
     won: false,
     over: false,
   };
 
   let wormhole = null;
-  let signalItem = null;
+  const signalItems = [null, null, null];
 
   const range = (a, b) => a + rand() * (b - a);
   const place = (minD, maxD) => {
@@ -142,12 +153,15 @@ export function createWorld(random, seed = 0) {
 
   function generate() {
     let n = 0;
-    // Signal 1 first: 520-680 units out, so the first discovery lands <30s
-    // but only after the player actually flies out to it.
-    const sa = rand() * Math.PI * 2;
-    const sd = range(SIGNAL_MIN, SIGNAL_MAX);
-    signalItem = fill(n++, KIND_SIGNAL, Math.cos(sa) * sd, Math.sin(sa) * sd, 16, SCORES.signal);
-    // Wormhole at the origin, dormant until signal 1 is recovered.
+    // One signal per zone, sequential: only the current one can be found.
+    // Signal 1 sits 520–680u out, beyond the 420u scan radius, so the first
+    // discovery lands <30s but only after the player actually flies out.
+    for (let s = 0; s < 3; s++) {
+      const sa = rand() * Math.PI * 2;
+      const sd = range(SIGNAL_RANGES[s][0], SIGNAL_RANGES[s][1]);
+      signalItems[s] = fill(n++, KIND_SIGNAL, Math.cos(sa) * sd, Math.sin(sa) * sd, 16, SCORES.signal);
+    }
+    // Wormhole at the origin, dormant until signal 3 is recovered.
     wormhole = fill(n++, KIND_WORMHOLE, 0, 0, WORMHOLE_RANGE, 0);
     wormhole.active = false;
     for (let i = 0; i < COUNTS.planets; i++) {
@@ -162,16 +176,24 @@ export function createWorld(random, seed = 0) {
       const p = place(600, HALF - 100);
       fill(n++, KIND_ANOMALY, p[0], p[1], range(18, 30), SCORES.anomaly);
     }
+    let firstCrystal = null;
+    let secondCrystal = null;
     for (let i = 0; i < COUNTS.crystals; i++) {
       const p = place(200, HALF - 200);
-      fill(n++, KIND_CRYSTAL, p[0], p[1], 10, 0);
+      const it = fill(n++, KIND_CRYSTAL, p[0], p[1], 10, 0);
+      if (i === 0) firstCrystal = it;
+      if (i === 1) secondCrystal = it;
     }
-    // One crystal is guaranteed near signal 1: the first scan is a decision,
-    // not a dead end, and the trip home starts with a topped-up tank.
-    const c = items[2 + COUNTS.planets + COUNTS.artifacts + COUNTS.anomalies];
-    const ca = rand() * Math.PI * 2;
-    c.x = signalItem.x + Math.cos(ca) * 130;
-    c.y = signalItem.y + Math.sin(ca) * 130;
+    // A crystal is guaranteed near signal 1 (the trip home starts with a
+    // topped-up tank) and near signal 3 (fuel for the run back through
+    // the collapse). Each is one of the already-placed crystals, moved.
+    function nearSignal(crystal, signal) {
+      const ca = rand() * Math.PI * 2;
+      crystal.x = signal.x + Math.cos(ca) * CRYSTAL_NEAR_SIGNAL;
+      crystal.y = signal.y + Math.sin(ca) * CRYSTAL_NEAR_SIGNAL;
+    }
+    if (firstCrystal) nearSignal(firstCrystal, signalItems[0]);
+    if (secondCrystal) nearSignal(secondCrystal, signalItems[2]);
     for (let i = 0; i < COUNTS.asteroids; i++) {
       const p = place(ASTEROID_MIN, HALF - 50);
       const it = fill(n++, KIND_ASTEROID, p[0], p[1], range(8, 22), 0);
@@ -262,6 +284,29 @@ export function createWorld(random, seed = 0) {
     return EVENT_DISCOVER;
   }
 
+  // The current signal: the first one not yet recovered. Signals are
+  // strictly sequential — a later signal can never be found early.
+  function currentSignal() {
+    if (state.signalsFound >= 3) return null;
+    return signalItems[state.signalsFound];
+  }
+
+  // Pick 3 distinct upgrades the player does not have yet. Deterministic:
+  // a fresh RNG seeded from the world seed + which signal this is, so the
+  // same seed always offers the same trio for the same signal.
+  function offerUpgrades() {
+    const owned = state.upgrades;
+    const pool = UPGRADES.filter((u) => owned.indexOf(u.id) < 0);
+    const pickRand = createRandom((state.seed ^ Math.imul(state.signalsFound + 1, 0x9e3779b9)) >>> 0);
+    const choices = [];
+    const bag = pool.slice();
+    while (choices.length < 3 && bag.length > 0) {
+      const i = Math.floor(pickRand() * bag.length);
+      choices.push(bag.splice(i, 1)[0].id);
+    }
+    return choices;
+  }
+
   function discoverSignal(item) {
     item.discovered = true;
     item.revealed = true;
@@ -269,17 +314,60 @@ export function createWorld(random, seed = 0) {
     state.signalsFound += 1;
     state.score += SCORES.signal;
     addLog(LOGS[state.signalsFound - 1]);
-    wormhole.active = true;
+    if (state.signalsFound < 3) {
+      // An upgrade is earned: the picker opens (main.js pauses the world
+      // until the player chooses) with 3 fresh options.
+      state.upgradeChoices = offerUpgrades();
+      state.upgradePending = true;
+      return EVENT_SIGNAL | EVENT_UPGRADE;
+    }
+    // Signal 3: the collapse begins and the wormhole opens at the origin.
+    addLog('WARNING — VOID COLLAPSE INITIATED');
     addLog('Wormhole open at the origin. Return to escape.');
+    wormhole.active = true;
+    state.collapse.active = true;
+    state.collapse.timer = 0;
+    state.collapse.radius = COLLAPSE.startRadius;
+    state.collapse.warned = false;
     return EVENT_SIGNAL;
+  }
+
+  // Apply the picked upgrade (index into state.upgradeChoices) and close
+  // the picker. Called by main.js from the upgrade screen, or by the
+  // screenshot autopilot, which always takes the first option.
+  function applyUpgrade(choiceIndex) {
+    if (!state.upgradePending) return null;
+    const id = state.upgradeChoices[choiceIndex] || state.upgradeChoices[0];
+    if (!id) {
+      state.upgradePending = false;
+      state.upgradeChoices = [];
+      return null;
+    }
+    const fx = UPGRADE_EFFECTS[id] || {};
+    if (fx.scanRadiusMult) state.scanRadius = Math.round(SCANNER.radius * fx.scanRadiusMult);
+    if (fx.drainMult) state.drainMult = fx.drainMult;
+    if (fx.speedMult) state.speedMult = fx.speedMult;
+    if (fx.regenSecs) state.ship.regenSecs = fx.regenSecs;
+    if (fx.hullBonus) {
+      state.ship.hullMax += fx.hullBonus;
+      state.ship.hull = Math.min(state.ship.hullMax, state.ship.hull + fx.hullBonus);
+    }
+    if (fx.magnetRange) state.magnetRange = fx.magnetRange;
+    state.upgrades.push(id);
+    state.upgradePending = false;
+    state.upgradeChoices = [];
+    const def = UPGRADES.find((u) => u.id === id);
+    if (def) addLog('Upgrade installed: ' + def.name + '.');
+    return id;
   }
 
   function reset() {
     restoreSnapshot();
     const s = state.ship;
     s.x = 0; s.y = 0; s.vx = 0; s.vy = 0; s.angle = 0;
-    s.hull = HULL.max; s.energy = ENERGY.max;
-    s.charges = SCANNER.charges; s.regenTimer = 0; s.invuln = 0; s.thrust = false;
+    s.hull = HULL.max; s.hullMax = HULL.max; s.energy = ENERGY.max;
+    s.charges = SCANNER.charges; s.regenTimer = 0; s.regenSecs = SCANNER.regen;
+    s.invuln = 0; s.thrust = false;
     state.fog.fill(0);
     state.signalsFound = 0;
     state.score = 0;
@@ -289,10 +377,18 @@ export function createWorld(random, seed = 0) {
     state.log.length = 0;
     state.zone = ZONES[0].name;
     state.collapse.active = false;
-    state.collapse.radius = HALF;
+    state.collapse.radius = COLLAPSE.startRadius;
     state.collapse.timer = 0;
+    state.collapse.warned = false;
     state.pulse.active = false;
     state.pulse.t = 0;
+    state.scanRadius = SCANNER.radius;
+    state.drainMult = 1;
+    state.speedMult = 1;
+    state.magnetRange = CRYSTAL_RANGE;
+    state.upgrades.length = 0;
+    state.upgradePending = false;
+    state.upgradeChoices = [];
     state.leftHome = false;
     state.won = false;
     state.over = false;
@@ -313,10 +409,10 @@ export function createWorld(random, seed = 0) {
 
     const boosting = !!(inp.boost && inp.thrust);
     if (inp.thrust) {
-      const a = boosting ? SHIP.boostAccel : SHIP.accel;
+      const a = (boosting ? SHIP.boostAccel : SHIP.accel) * state.speedMult;
       ship.vx += Math.cos(ship.angle) * a * dt;
       ship.vy += Math.sin(ship.angle) * a * dt;
-      const max = boosting ? SHIP.boost : SHIP.speed;
+      const max = (boosting ? SHIP.boost : SHIP.speed) * state.speedMult;
       const sp = Math.hypot(ship.vx, ship.vy);
       if (sp > max) {
         const k = max / sp;
@@ -365,14 +461,15 @@ export function createWorld(random, seed = 0) {
     if (ship.y > HALF) { ship.y = HALF; ship.vy = -Math.abs(ship.vy) * 0.5; }
 
     // Energy always drains; boosting costs extra. Empty tank ends the run.
-    ship.energy -= (ENERGY.drain + (boosting ? ENERGY.boostDrain : 0)) * dt;
+    // Efficient Core multiplies the whole drain (passive + boost).
+    ship.energy -= (ENERGY.drain + (boosting ? ENERGY.boostDrain : 0)) * state.drainMult * dt;
 
     // Scanner charges regenerate slowly; each scan is a decision.
     if (ship.charges < SCANNER.charges) {
       ship.regenTimer += dt;
-      if (ship.regenTimer >= SCANNER.regen) {
+      if (ship.regenTimer >= ship.regenSecs) {
         ship.charges += 1;
-        ship.regenTimer -= SCANNER.regen;
+        ship.regenTimer -= ship.regenSecs;
       }
     } else {
       ship.regenTimer = 0;
@@ -385,6 +482,24 @@ export function createWorld(random, seed = 0) {
     }
     if (ship.invuln > 0) ship.invuln -= dt;
 
+    // Void Collapse: the safe radius shrinks 3000 → 150 over 22 s, then
+    // holds at 150. Outside it, the hull burns at 16/s.
+    if (state.collapse.active) {
+      state.collapse.timer += dt;
+      const f = Math.min(1, state.collapse.timer / COLLAPSE.duration);
+      state.collapse.radius = COLLAPSE.startRadius
+        - (COLLAPSE.startRadius - COLLAPSE.endRadius) * f;
+      const dOrigin = Math.hypot(ship.x, ship.y);
+      if (dOrigin > state.collapse.radius) {
+        ship.hull -= COLLAPSE.damagePerSec * dt;
+        events |= EVENT_COLLAPSE;
+        if (!state.collapse.warned) {
+          state.collapse.warned = true;
+          addLog('Outside the safe radius — the void is burning the hull!');
+        }
+      }
+    }
+
     // Scan pulse: reveals everything in range, discovers what it touches,
     // and permanently paints the fog mask inside the radius.
     if (inp.scan && ship.charges > 0) {
@@ -394,15 +509,16 @@ export function createWorld(random, seed = 0) {
       state.pulse.age = 0;
       state.pulse.x = ship.x;
       state.pulse.y = ship.y;
-      paintFog(ship.x, ship.y, SCANNER.radius);
+      paintFog(ship.x, ship.y, state.scanRadius);
+      const current = currentSignal();
       for (let i = 0; i < total; i++) {
         const it = items[i];
         if (!it.active) continue;
         const d = Math.hypot(it.x - ship.x, it.y - ship.y);
-        if (d > SCANNER.radius) continue;
+        if (d > state.scanRadius) continue;
         it.revealed = true;
         if (it.kind === KIND_SIGNAL) {
-          if (state.signalsFound === 0 && !it.discovered) events |= discoverSignal(it);
+          if (current && it === current && !it.discovered) events |= discoverSignal(it);
         } else if (
           (it.kind === KIND_PLANET || it.kind === KIND_ARTIFACT || it.kind === KIND_ANOMALY)
           && !it.discovered
@@ -413,6 +529,7 @@ export function createWorld(random, seed = 0) {
     }
 
     // Proximity pass: discoveries, crystal pickups, asteroid hits, escape.
+    const current = currentSignal();
     for (let i = 0; i < total; i++) {
       const it = items[i];
       if (!it.active) continue;
@@ -422,11 +539,11 @@ export function createWorld(random, seed = 0) {
       if (it.kind === KIND_PLANET || it.kind === KIND_ARTIFACT || it.kind === KIND_ANOMALY) {
         if (!it.discovered && d < DISCOVER_RANGE) events |= discoverItem(it);
       } else if (it.kind === KIND_SIGNAL) {
-        if (state.signalsFound === 0 && !it.discovered && d < SIGNAL_RANGE) {
+        if (current && it === current && !it.discovered && d < SIGNAL_RANGE) {
           events |= discoverSignal(it);
         }
       } else if (it.kind === KIND_CRYSTAL) {
-        if (d < CRYSTAL_RANGE) {
+        if (d < state.magnetRange) {
           it.active = false;
           ship.energy = Math.min(ENERGY.max, ship.energy + ENERGY.crystal);
           if (ship.charges < SCANNER.charges) ship.charges += 1;
@@ -481,5 +598,7 @@ export function createWorld(random, seed = 0) {
   generate();
   state.reset = reset;
   state.step = step;
+  state.applyUpgrade = applyUpgrade;
+  state.currentSignal = currentSignal;
   return state;
 }
